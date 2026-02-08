@@ -1,0 +1,275 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/codex"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/codex"
+BIN_PATH="$DATA_DIR/codex"
+VER_FILE="$DATA_DIR/.version"
+
+mkdir -p "$DATA_DIR" "$CACHE_DIR"
+
+# Fetch latest release tag and best asset URL for this platform.
+read -r LATEST_TAG ASSET_URL ASSET_NAME ASSET_FORMAT ASSET_HASH ASSET_DIGEST < <(
+  python3 - <<'PY'
+import json
+import platform
+import sys
+import urllib.request
+from urllib.parse import urlparse
+
+api_url = "https://api.github.com/repos/openai/codex/releases/latest"
+
+with urllib.request.urlopen(api_url, timeout=5) as r:
+    data = json.load(r)
+
+assets = data.get("assets", [])
+tag = data.get("tag_name", "") or ""
+
+sysname = platform.system()
+arch = platform.machine().lower()
+
+# Normalize arch names
+if arch in ("x86_64", "amd64"):
+    arch = "x86_64"
+elif arch in ("aarch64", "arm64"):
+    arch = "aarch64"
+
+preferred = []
+
+if sysname == "Darwin" and arch == "aarch64":
+    preferred = [
+        ("codex-aarch64-apple-darwin.tar.gz", "tar.gz"),
+        ("codex-aarch64-apple-darwin.zst", "zst"),
+    ]
+elif sysname == "Darwin" and arch == "x86_64":
+    preferred = [
+        ("codex-x86_64-apple-darwin.tar.gz", "tar.gz"),
+        ("codex-x86_64-apple-darwin.zst", "zst"),
+    ]
+elif sysname == "Linux" and arch == "aarch64":
+    preferred = [
+        ("codex-aarch64-unknown-linux-gnu.tar.gz", "tar.gz"),
+        ("codex-aarch64-unknown-linux-musl.tar.gz", "tar.gz"),
+        ("codex-aarch64-unknown-linux-gnu.zst", "zst"),
+        ("codex-aarch64-unknown-linux-musl.zst", "zst"),
+    ]
+elif sysname == "Linux" and arch == "x86_64":
+    preferred = [
+        ("codex-x86_64-unknown-linux-gnu.tar.gz", "tar.gz"),
+        ("codex-x86_64-unknown-linux-musl.tar.gz", "tar.gz"),
+        ("codex-x86_64-unknown-linux-gnu.zst", "zst"),
+        ("codex-x86_64-unknown-linux-musl.zst", "zst"),
+    ]
+elif sysname == "Windows":
+    preferred = [
+        ("codex-x86_64-pc-windows-msvc.exe", "bin"),
+        ("codex-aarch64-pc-windows-msvc.exe", "bin"),
+    ]
+
+asset_by_name = {a.get("name"): a for a in assets}
+
+selected = None
+for name, fmt in preferred:
+    if name in asset_by_name:
+        a = asset_by_name[name]
+        selected = (a.get("browser_download_url", ""), a.get("name", ""), fmt)
+        break
+
+def pick_from_dotslash():
+    if "codex" not in asset_by_name:
+        return None
+    manifest_url = asset_by_name["codex"].get("browser_download_url", "")
+    if not manifest_url:
+        return None
+    with urllib.request.urlopen(manifest_url, timeout=5) as r:
+        content = r.read().decode("utf-8", "replace")
+    # First line is shebang, JSON starts on line 2.
+    lines = content.splitlines()
+    if len(lines) < 2:
+        return None
+    manifest = json.loads("\n".join(lines[1:]))
+    platforms = manifest.get("platforms", {})
+    platform_key = None
+    if sysname == "Darwin" and arch == "aarch64":
+        platform_key = "macos-aarch64"
+    elif sysname == "Darwin" and arch == "x86_64":
+        platform_key = "macos-x86_64"
+    elif sysname == "Linux" and arch == "x86_64":
+        platform_key = "linux-x86_64"
+    elif sysname == "Linux" and arch == "aarch64":
+        platform_key = "linux-aarch64"
+    elif sysname == "Windows" and arch == "x86_64":
+        platform_key = "windows-x86_64"
+    if not platform_key or platform_key not in platforms:
+        return None
+    entry = platforms[platform_key]
+    providers = entry.get("providers", [])
+    url = ""
+    for p in providers:
+        if isinstance(p, dict) and p.get("url"):
+            url = p["url"]
+            break
+    if not url:
+        return None
+    fmt = entry.get("format", "")
+    # Try to infer name from URL when possible.
+    name = entry.get("path", "codex")
+    try:
+        parsed = urlparse(url)
+        if parsed.path:
+            name = parsed.path.rsplit("/", 1)[-1] or name
+    except Exception:
+        pass
+    return (url, name, fmt)
+
+if not selected:
+    selected = pick_from_dotslash()
+
+if not selected:
+    print("", "", "", "", "", "", end="")
+    sys.exit(0)
+
+url, name, fmt = selected
+digest = ""
+hash_alg = ""
+if "codex" in asset_by_name and url == asset_by_name.get("codex", {}).get("browser_download_url"):
+    # Not expected, but keep fields empty.
+    pass
+else:
+    # If selected via dotslash manifest, it has a digest/hash.
+    try:
+        # Recompute if coming from manifest.
+        if "codex" in asset_by_name and url and url.endswith(".zst"):
+            manifest_url = asset_by_name["codex"].get("browser_download_url", "")
+            if manifest_url:
+                with urllib.request.urlopen(manifest_url, timeout=5) as r:
+                    content = r.read().decode("utf-8", "replace")
+                lines = content.splitlines()
+                if len(lines) >= 2:
+                    manifest = json.loads("\n".join(lines[1:]))
+                    platforms = manifest.get("platforms", {})
+                    platform_key = None
+                    if sysname == "Darwin" and arch == "aarch64":
+                        platform_key = "macos-aarch64"
+                    elif sysname == "Darwin" and arch == "x86_64":
+                        platform_key = "macos-x86_64"
+                    elif sysname == "Linux" and arch == "x86_64":
+                        platform_key = "linux-x86_64"
+                    elif sysname == "Linux" and arch == "aarch64":
+                        platform_key = "linux-aarch64"
+                    elif sysname == "Windows" and arch == "x86_64":
+                        platform_key = "windows-x86_64"
+                    if platform_key and platform_key in platforms:
+                        entry = platforms[platform_key]
+                        digest = entry.get("digest", "")
+                        hash_alg = entry.get("hash", "")
+    except Exception:
+        pass
+
+print(tag, url, name, fmt, hash_alg, digest)
+PY
+)
+
+if [[ -z "${LATEST_TAG}" || -z "${ASSET_URL}" ]]; then
+  echo "Failed to resolve latest Codex release." >&2
+  exit 1
+fi
+
+LOCAL_TAG=""
+if [[ -f "$VER_FILE" ]]; then
+  LOCAL_TAG="$(cat "$VER_FILE" 2>/dev/null || true)"
+fi
+
+BIN_IS_DOTSLASH=0
+if [[ -f "$BIN_PATH" ]]; then
+  if head -n 1 "$BIN_PATH" 2>/dev/null | grep -q '^#!/usr/bin/env dotslash'; then
+    BIN_IS_DOTSLASH=1
+  fi
+fi
+
+verify_blake3() {
+  local file_path="$1"
+  local expected_digest="$2"
+  if [[ -z "$expected_digest" ]]; then
+    return 0
+  fi
+  local hasher=""
+  if command -v b3sum >/dev/null 2>&1; then
+    hasher="b3sum"
+  elif command -v b3 >/dev/null 2>&1; then
+    hasher="b3"
+  elif command -v blake3 >/dev/null 2>&1; then
+    hasher="blake3"
+  fi
+  local actual=""
+  if [[ -n "$hasher" ]]; then
+    actual="$($hasher "$file_path" | awk '{print $1}')"
+  else
+    actual="$(python3 - <<'PY' "$file_path" 2>/dev/null || true
+import sys
+try:
+    import blake3  # type: ignore
+except Exception:
+    sys.exit(2)
+path=sys.argv[1]
+with open(path,'rb') as f:
+    h=blake3.blake3()
+    for chunk in iter(lambda: f.read(1024*1024), b''):
+        h.update(chunk)
+print(h.hexdigest())
+PY
+)"
+    if [[ -z "$actual" ]]; then
+      echo "Warning: blake3 tool not found and Python blake3 module unavailable; skipping checksum verification." >&2
+      return 0
+    fi
+  fi
+  if [[ "$actual" != "$expected_digest" ]]; then
+    echo "Checksum verification failed for $file_path" >&2
+    echo "Expected: $expected_digest" >&2
+    echo "Actual:   $actual" >&2
+    return 1
+  fi
+  return 0
+}
+
+if [[ ! -x "$BIN_PATH" || "$LOCAL_TAG" != "$LATEST_TAG" || "$BIN_IS_DOTSLASH" -eq 1 ]]; then
+  TMP_DIR="$(mktemp -d "$CACHE_DIR/codex.XXXXXX")"
+  trap 'rm -rf "$TMP_DIR"' EXIT
+
+  DOWNLOAD_PATH="$TMP_DIR/$ASSET_NAME"
+  curl -fsSL --connect-timeout 3 --max-time 15 "$ASSET_URL" -o "$DOWNLOAD_PATH"
+
+  if [[ "$ASSET_NAME" == *.tar.gz || "$ASSET_FORMAT" == "tar.gz" ]]; then
+    tar -xzf "$DOWNLOAD_PATH" -C "$TMP_DIR"
+    rm -f "$DOWNLOAD_PATH"
+    if [[ -f "$TMP_DIR/codex" ]]; then
+      mv "$TMP_DIR/codex" "$BIN_PATH"
+    else
+      # Try to find a codex binary or a single extracted file.
+      FOUND="$(find "$TMP_DIR" -type f -name 'codex' | head -n 1 || true)"
+      if [[ -z "$FOUND" ]]; then
+        ALL_FILES=()
+        while IFS= read -r -d '' f; do ALL_FILES+=("$f"); done < <(find "$TMP_DIR" -type f -print0)
+        if [[ "${#ALL_FILES[@]}" -eq 1 ]]; then
+          FOUND="${ALL_FILES[0]}"
+        fi
+      fi
+      if [[ -z "$FOUND" ]]; then
+        echo "Downloaded archive does not contain codex binary." >&2
+        exit 1
+      fi
+      mv "$FOUND" "$BIN_PATH"
+    fi
+  elif [[ "$ASSET_NAME" == *.zst || "$ASSET_FORMAT" == "zst" ]]; then
+    zstd -d -q -f "$DOWNLOAD_PATH" -o "$BIN_PATH"
+  else
+    mv "$DOWNLOAD_PATH" "$BIN_PATH"
+  fi
+
+  verify_blake3 "$BIN_PATH" "$ASSET_DIGEST"
+  chmod +x "$BIN_PATH"
+  echo "$LATEST_TAG" > "$VER_FILE"
+fi
+
+exec "$BIN_PATH" "$@"
