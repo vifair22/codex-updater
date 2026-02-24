@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Resolve symlinks to find the real script location
+SCRIPT_SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "$SCRIPT_SOURCE" ]]; do
+  SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_SOURCE")" && pwd)"
+  SCRIPT_SOURCE="$(readlink "$SCRIPT_SOURCE")"
+  # If relative symlink, resolve relative to the symlink's directory
+  [[ "$SCRIPT_SOURCE" != /* ]] && SCRIPT_SOURCE="$SCRIPT_DIR/$SCRIPT_SOURCE"
+done
+SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_SOURCE")" && pwd)"
+
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/codex"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/codex"
 BIN_PATH="$DATA_DIR/codex"
@@ -9,166 +19,18 @@ VER_FILE="$DATA_DIR/.version"
 mkdir -p "$DATA_DIR" "$CACHE_DIR"
 
 # Fetch latest release tag and best asset URL for this platform.
-read -r LATEST_TAG ASSET_URL ASSET_NAME ASSET_FORMAT ASSET_HASH ASSET_DIGEST < <(
-  python3 - <<'PY'
-import json
-import platform
-import sys
-import urllib.request
-from urllib.parse import urlparse
-
-api_url = "https://api.github.com/repos/openai/codex/releases/latest"
-
-with urllib.request.urlopen(api_url, timeout=5) as r:
-    data = json.load(r)
-
-assets = data.get("assets", [])
-tag = data.get("tag_name", "") or ""
-
-sysname = platform.system()
-arch = platform.machine().lower()
-
-# Normalize arch names
-if arch in ("x86_64", "amd64"):
-    arch = "x86_64"
-elif arch in ("aarch64", "arm64"):
-    arch = "aarch64"
-
-preferred = []
-
-if sysname == "Darwin" and arch == "aarch64":
-    preferred = [
-        ("codex-aarch64-apple-darwin.tar.gz", "tar.gz"),
-        ("codex-aarch64-apple-darwin.zst", "zst"),
-    ]
-elif sysname == "Darwin" and arch == "x86_64":
-    preferred = [
-        ("codex-x86_64-apple-darwin.tar.gz", "tar.gz"),
-        ("codex-x86_64-apple-darwin.zst", "zst"),
-    ]
-elif sysname == "Linux" and arch == "aarch64":
-    preferred = [
-        ("codex-aarch64-unknown-linux-gnu.tar.gz", "tar.gz"),
-        ("codex-aarch64-unknown-linux-musl.tar.gz", "tar.gz"),
-        ("codex-aarch64-unknown-linux-gnu.zst", "zst"),
-        ("codex-aarch64-unknown-linux-musl.zst", "zst"),
-    ]
-elif sysname == "Linux" and arch == "x86_64":
-    preferred = [
-        ("codex-x86_64-unknown-linux-gnu.tar.gz", "tar.gz"),
-        ("codex-x86_64-unknown-linux-musl.tar.gz", "tar.gz"),
-        ("codex-x86_64-unknown-linux-gnu.zst", "zst"),
-        ("codex-x86_64-unknown-linux-musl.zst", "zst"),
-    ]
-elif sysname == "Windows":
-    preferred = [
-        ("codex-x86_64-pc-windows-msvc.exe", "bin"),
-        ("codex-aarch64-pc-windows-msvc.exe", "bin"),
-    ]
-
-asset_by_name = {a.get("name"): a for a in assets}
-
-selected = None
-for name, fmt in preferred:
-    if name in asset_by_name:
-        a = asset_by_name[name]
-        selected = (a.get("browser_download_url", ""), a.get("name", ""), fmt)
-        break
-
-def pick_from_dotslash():
-    if "codex" not in asset_by_name:
-        return None
-    manifest_url = asset_by_name["codex"].get("browser_download_url", "")
-    if not manifest_url:
-        return None
-    with urllib.request.urlopen(manifest_url, timeout=5) as r:
-        content = r.read().decode("utf-8", "replace")
-    # First line is shebang, JSON starts on line 2.
-    lines = content.splitlines()
-    if len(lines) < 2:
-        return None
-    manifest = json.loads("\n".join(lines[1:]))
-    platforms = manifest.get("platforms", {})
-    platform_key = None
-    if sysname == "Darwin" and arch == "aarch64":
-        platform_key = "macos-aarch64"
-    elif sysname == "Darwin" and arch == "x86_64":
-        platform_key = "macos-x86_64"
-    elif sysname == "Linux" and arch == "x86_64":
-        platform_key = "linux-x86_64"
-    elif sysname == "Linux" and arch == "aarch64":
-        platform_key = "linux-aarch64"
-    elif sysname == "Windows" and arch == "x86_64":
-        platform_key = "windows-x86_64"
-    if not platform_key or platform_key not in platforms:
-        return None
-    entry = platforms[platform_key]
-    providers = entry.get("providers", [])
-    url = ""
-    for p in providers:
-        if isinstance(p, dict) and p.get("url"):
-            url = p["url"]
-            break
-    if not url:
-        return None
-    fmt = entry.get("format", "")
-    # Try to infer name from URL when possible.
-    name = entry.get("path", "codex")
-    try:
-        parsed = urlparse(url)
-        if parsed.path:
-            name = parsed.path.rsplit("/", 1)[-1] or name
-    except Exception:
-        pass
-    return (url, name, fmt)
-
-if not selected:
-    selected = pick_from_dotslash()
-
-if not selected:
-    print("", "", "", "", "", "", end="")
-    sys.exit(0)
-
-url, name, fmt = selected
-digest = ""
-hash_alg = ""
-if "codex" in asset_by_name and url == asset_by_name.get("codex", {}).get("browser_download_url"):
-    # Not expected, but keep fields empty.
-    pass
-else:
-    # If selected via dotslash manifest, it has a digest/hash.
-    try:
-        # Recompute if coming from manifest.
-        if "codex" in asset_by_name and url and url.endswith(".zst"):
-            manifest_url = asset_by_name["codex"].get("browser_download_url", "")
-            if manifest_url:
-                with urllib.request.urlopen(manifest_url, timeout=5) as r:
-                    content = r.read().decode("utf-8", "replace")
-                lines = content.splitlines()
-                if len(lines) >= 2:
-                    manifest = json.loads("\n".join(lines[1:]))
-                    platforms = manifest.get("platforms", {})
-                    platform_key = None
-                    if sysname == "Darwin" and arch == "aarch64":
-                        platform_key = "macos-aarch64"
-                    elif sysname == "Darwin" and arch == "x86_64":
-                        platform_key = "macos-x86_64"
-                    elif sysname == "Linux" and arch == "x86_64":
-                        platform_key = "linux-x86_64"
-                    elif sysname == "Linux" and arch == "aarch64":
-                        platform_key = "linux-aarch64"
-                    elif sysname == "Windows" and arch == "x86_64":
-                        platform_key = "windows-x86_64"
-                    if platform_key and platform_key in platforms:
-                        entry = platforms[platform_key]
-                        digest = entry.get("digest", "")
-                        hash_alg = entry.get("hash", "")
-    except Exception:
-        pass
-
-print(tag, url, name, fmt, hash_alg, digest)
-PY
-)
+RELEASE_OUTPUT="$(python3 "$SCRIPT_DIR/lib/fetch_release.py" 2>&1)" || {
+  exit_code=$?
+  case $exit_code in
+    1) echo "Error: Failed to reach GitHub API" >&2 ;;
+    2) echo "Error: No compatible release found for this platform" >&2 ;;
+    3) echo "Error: Invalid response from GitHub API" >&2 ;;
+    *) echo "Error: Unknown error fetching release (exit code: $exit_code)" >&2 ;;
+  esac
+  echo "Details: $RELEASE_OUTPUT" >&2
+  exit 1
+}
+read -r LATEST_TAG ASSET_URL ASSET_NAME ASSET_FORMAT ASSET_HASH ASSET_DIGEST <<< "$RELEASE_OUTPUT"
 
 if [[ -z "${LATEST_TAG}" || -z "${ASSET_URL}" ]]; then
   echo "Failed to resolve latest Codex release." >&2
@@ -205,24 +67,16 @@ verify_blake3() {
   if [[ -n "$hasher" ]]; then
     actual="$($hasher "$file_path" | awk '{print $1}')"
   else
-    actual="$(python3 - <<'PY' "$file_path" 2>/dev/null || true
-import sys
-try:
-    import blake3  # type: ignore
-except Exception:
-    sys.exit(2)
-path=sys.argv[1]
-with open(path,'rb') as f:
-    h=blake3.blake3()
-    for chunk in iter(lambda: f.read(1024*1024), b''):
-        h.update(chunk)
-print(h.hexdigest())
-PY
-)"
-    if [[ -z "$actual" ]]; then
-      echo "Warning: blake3 tool not found and Python blake3 module unavailable; skipping checksum verification." >&2
+    actual="$(python3 "$SCRIPT_DIR/lib/blake3_hash.py" "$file_path" 2>/dev/null)" || {
+      exit_code=$?
+      if [[ $exit_code -eq 2 ]]; then
+        echo "Warning: blake3 tool not found and Python blake3 module unavailable; skipping checksum verification." >&2
+        return 0
+      fi
+      # exit_code 1 = file error, but we still return 0 to skip verification with warning
+      echo "Warning: Could not compute blake3 hash; skipping checksum verification." >&2
       return 0
-    fi
+    }
   fi
   if [[ "$actual" != "$expected_digest" ]]; then
     echo "Checksum verification failed for $file_path" >&2
